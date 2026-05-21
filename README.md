@@ -67,15 +67,6 @@ Boundary oranı: **%8.87** 5 paragraflık gruplama ile organik section geçişle
 | Optimizer | AdamW + cosine warmup |
 | Loss | BCEWithLogitsLoss (pos_weight: 10.3) |
 
-**Sonuçlar (Epoch 3):**
-
-| Metrik | Değer |
-|---|---|
-| Val F1 | 0.4941 |
-| Precision | 0.4188 |
-| Recall | 0.6023 |
-| Threshold | 0.70 |
-
 ---
 
 ## Teknolojiler
