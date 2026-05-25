@@ -85,6 +85,10 @@ Boundary oranı: **%8.3** — Wikipedia bölüm geçişlerinden organik olarak �
 
 **Sonuçlar:**
 
+ Akademik literatürde Wikipedia bölüm geçişleri üzerinde eğitilmiş modeller çok güçlü encoderlere rağmen genellikle **F1=0.55-0.65** bandında.
+ yaklaşık **%8** lik orandaki boundaryleri tespit etme görevi için hiç fena sayılmayacak sonuçlar olduğunu önden söyleyeyim. 
+ Eğer bu görevde model rastgele seçimler yaparak boundary arasaydı **F1= 0.08** olurdu.
+
 | Metrik | Değer |
 |---|---|
 | Val F1 | 0.4860 |
@@ -111,4 +115,4 @@ smart_chunker.pt
 
 ## Teknolojiler
 
-`PyTorch` `HuggingFace Transformers` `FastAPI` `Docker`
+`PyTorch` `HuggingFace Transformers` `mE5-Small` `Cross-Sentence Attention: Custom Transformer`
