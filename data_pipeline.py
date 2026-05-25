@@ -6,82 +6,233 @@ import hashlib
 import nltk
 from pathlib import Path
 from dataclasses import dataclass, asdict
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Dict
 from tqdm import tqdm
 
 nltk.download("punkt",     quiet=True)
 nltk.download("punkt_tab", quiet=True)
 
-# SABİTLER
+
+#  CONFIG
 
 @dataclass
 class PipelineConfig:
-    # Pencere ayarları
     window_size: int = 20
-    stride:      int = 10
-
-    # Cümle filtresi
-    min_sent_len: int = 10
-    max_sent_len: int = 600
-
-    # Makale limitleri
-    wiki_en_articles:       int = 2000
-    wiki_tr_articles:       int = 1500
-    openwebtext_articles:   int = 500
-
-    # Çıktı
+    stride:      int = 15
+    min_sent_chars: int = 15
+    max_sent_chars: int = 512
+    wiki_en_articles: int = 15000
+    wiki_tr_articles: int = 5000
+    min_sections: int = 2
+    min_section_chars: int = 200
     output_dir:  str   = "data/"
     train_ratio: float = 0.80
     val_ratio:   float = 0.10
+    random_seed: int   = 42
 
 
 CFG = PipelineConfig()
 
 
-# 1. VERİ YAPISI
+#  VERİ YAPISI
 
 @dataclass
 class Segment:
-    sentences:  List[str]
-    boundaries: List[int]
-    source:     str
-    language:   str
-    doc_id:     str
+    sentences:   List[str]
+    pair_labels: List[int]
+    source:      str
+    language:    str
+    doc_id:      str
 
     def __post_init__(self):
-        assert len(self.sentences) == len(self.boundaries), (
-            f"sentences ({len(self.sentences)}) != boundaries ({len(self.boundaries)})"
-        )
+        assert len(self.pair_labels) == len(self.sentences) - 1
+        assert len(self.sentences) >= 2
 
 
-# 2. YARDIMCI FONKSİYONLAR
+#  YARDIMCI FONK
 
-def make_doc_id(prefix: str, title: str) -> str:
-    
-    # Çakışmaya karşı MD5 hash tabanlı doc_id
-    
-    slug  = re.sub(r'[^a-z0-9]', '_', title.lower())[:30]
-    h     = hashlib.md5(title.encode("utf-8")).hexdigest()[:8]
+def make_doc_id(prefix: str, key: str) -> str:
+    slug = re.sub(r"[^a-z0-9]", "_", key.lower())[:30]
+    h    = hashlib.md5(key.encode("utf-8")).hexdigest()[:8]
     return f"{prefix}_{slug}_{h}"
 
 
 def split_sentences(text: str, language: str = "en") -> List[str]:
+    lang = "turkish" if language == "tr" else "english"
+    raw  = nltk.sent_tokenize(text, language=lang)
+    result = []
+    for s in raw:
+        s = s.strip()
+        if not (CFG.min_sent_chars <= len(s) <= CFG.max_sent_chars):
+            continue
+        if re.match(r"^[\d\(\).,;\s]+$", s):
+            continue
+        words = s.split()
+        real_words = [w for w in words if re.search(r"[a-zA-ZğüşıöçĞÜŞİÖÇ]{3,}", w)]
+        if len(words) >= 3 and len(real_words) / len(words) < 0.40:
+            continue
+        colon_words = sum(1 for w in words if w.endswith(":"))
+        if colon_words >= 2 and colon_words / len(words) > 0.35:
+            continue
 
-    lang      = "turkish" if language == "tr" else "english"
-    sentences = nltk.sent_tokenize(text, language=lang)
-    return [
-        s.strip() for s in sentences
-        if CFG.min_sent_len < len(s.strip()) < CFG.max_sent_len
-    ]
+        if (re.search(r":\s", s)
+                and re.search(r"\b(Press|Verlag|Publishing|Editions|Yayınları)\b", s)
+                and not re.search(r"\b(is|are|was|were|has|have|bir|ve|olan|için)\b",
+                                  s, re.IGNORECASE)):
+            continue
+        result.append(s)
+    return result
 
 
-def detect_language(text: str) -> str:
+def clean_wiki_text(text: str) -> str:
+    text = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]", r"\1", text)
+    text = re.sub(r"\[\[[^\]]+\]\]",                  r"",   text)
+    text = re.sub(r"\{\{[^}]*\}\}",                   r"",   text)
+    text = re.sub(r"<[^>]+>",                         r"",   text)
+    text = re.sub(r"\b(thumb|right|left|center|upright|frameless|frame)\b", "", text)
+    text = re.sub(r" {2,}",                           r" ",  text)
 
-    tr_chars = set("çğışöüÇĞİŞÖÜ")
-    tr_count = sum(1 for c in text if c in tr_chars)
-    ratio    = tr_count / max(len(text), 1)
-    return "tr" if ratio > 0.005 else "en"
+    lines = text.splitlines()
+    clean_lines = []
+    for line in lines:
+        stripped = line.strip()
 
+        words = stripped.split()
+        if len(words) >= 4:
+            cap_words = sum(1 for w in words if w and w[0].isupper())
+            if (cap_words / len(words) > 0.60
+                    and not re.search(r"[.!?]", stripped)
+                    and not re.search(r"\b(is|are|was|were|has|have|had|"
+                                      r"bir|ve|ile|de|da|bu|için)\b",
+                                      stripped, re.IGNORECASE)):
+                continue
+        clean_lines.append(line)
+    text = "\n".join(clean_lines)
+
+    return text.strip()
+
+
+_DISAMBIG_PATTERNS = re.compile(
+    r"(\bmay refer to\b|"
+    r"\bcan refer to\b|"
+    r"\bfollowing.*\blist\b|"
+    r"şu anlamlara gelebilir|"
+    r"aşağıdaki anlamlara|"
+    r"anlam ayrımı|"
+    r"#REDIRECT|"
+    r"\{\{disambig\}\}|"
+    r"\{\{dab\}\})",
+    re.IGNORECASE,
+)
+
+_LIST_PAGE_PATTERNS = re.compile(
+    r"^(List of |Index of |Outline of |Glossary of |"
+    r"Liste |Listesi |Kategorisi )",
+    re.IGNORECASE,
+)
+
+_CATEGORY_LINE = re.compile(
+    r"^(Category:|Categories:|[A-Z][a-z]+ (of|in|from|by) [A-Z])",
+)
+
+_REPETITIVE_PREFIX = re.compile(
+    r"^(Comic title:|Episode:|Chapter:|Issue:|Season \d|Vol\.|Track \d|#\d)",
+    re.IGNORECASE,
+)
+
+_MIN_TEXT_LEN = 600
+
+
+def is_junk_article(title: str, text: str, language: str = "en") -> bool:
+    if len(text) < _MIN_TEXT_LEN:
+        return True
+
+    if re.search(r"\(anlam ayrımı\)|\(disambiguation\)|\(listesi\)", title, re.IGNORECASE):
+        return True
+
+    if _LIST_PAGE_PATTERNS.match(title):
+        return True
+
+    if _DISAMBIG_PATTERNS.search(text[:400]):
+        return True
+
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+
+    if len(lines) >= 5:
+        short_lines = sum(1 for l in lines if len(l) < 60)
+        threshold   = 0.85 if language == "tr" else 0.70
+        if short_lines / len(lines) > threshold:
+            return True
+
+        sample       = lines[:20]
+        prefix_lines = sum(1 for l in sample if _REPETITIVE_PREFIX.match(l))
+        if len(sample) >= 5 and prefix_lines / len(sample) > 0.30:
+            return True
+
+    return False
+
+
+SKIP_SECTIONS = {
+    # EN
+    "references", "see also", "external links", "notes", "bibliography",
+    "further reading", "footnotes", "citations", "sources", "works cited",
+    "gallery", "awards", "awards and nominations", "discography", "filmography",
+    "videography", "selected works", "selected bibliography",
+    # TR
+    "kaynakça", "ayrıca bakınız", "dış bağlantılar", "notlar", "dipnotlar",
+    "kaynaklar", "bibliyografya", "galeri", "ödüller", "filmografi", "diskografi",
+    "seçilmiş eserler", "dış kaynaklar",
+}
+
+_HEADING_RE = re.compile(r"^(={2,4})\s*(.+?)\s*\1\s*$")
+
+
+def parse_wikipedia_sections(raw_text: str) -> List[Tuple[str, str]]:
+    text  = clean_wiki_text(raw_text)
+    lines = text.splitlines()
+
+    sections: List[Tuple[str, str]] = []
+    current_title  = "__intro__"
+    current_lines: List[str] = []
+
+    def flush():
+        content = " ".join(current_lines).strip()
+        if len(content) >= CFG.min_section_chars:
+            if current_title.lower() not in SKIP_SECTIONS:
+                sections.append((current_title, content))
+        current_lines.clear()
+
+    prev_blank = True
+
+    for line in lines:
+        stripped = line.strip()
+
+        if not stripped:
+            prev_blank = True
+            continue
+
+        is_heading = (
+            prev_blank
+            and 3 <= len(stripped) <= 60
+            and not re.search(r"[.,:;!?()]", stripped)
+            and re.match(r"[A-ZÇĞİÖŞÜa-z\u00C0-\u024F]", stripped)
+            and not re.match(r"^\d", stripped)
+            and len(stripped.split()) <= 6
+        )
+
+        if is_heading:
+            flush()
+            current_title = stripped
+        else:
+            current_lines.append(stripped)
+
+        prev_blank = False
+
+    flush()
+    return sections
+
+
+#  SEGMENT ÜRETME
 
 def build_segments(
     sections: List[Tuple[str, str]],
@@ -90,222 +241,157 @@ def build_segments(
     doc_id:   str,
 ) -> List[Segment]:
 
-    all_sentences:  List[str] = []
-    all_boundaries: List[int] = []
+    all_sentences:    List[str] = []
+    all_section_idxs: List[int] = []
 
-    valid_sections = [(t, s) for t, s in sections if s.strip()]
-    n_sections     = len(valid_sections)
+    for sec_idx, (_, text) in enumerate(sections):
 
-    for sec_idx, (_, text) in enumerate(valid_sections):
-        sentences = split_sentences(text, language)
-        if not sentences:
+        sents = split_sentences(text, language)
+        if len(sents) < 2:
             continue
 
-        is_last_section = (sec_idx == n_sections - 1)
-        n = len(sentences)
-
-        for sent_idx, sent in enumerate(sentences):
-            all_sentences.append(sent)
-            is_last_in_section = (sent_idx == n - 1)
-
-            boundary = 1 if (is_last_in_section and not is_last_section) else 0
-            all_boundaries.append(boundary)
+        for s in sents:
+            all_sentences.append(s)
+            all_section_idxs.append(sec_idx)
 
     if len(all_sentences) < 4:
         return []
 
+    all_pair_labels: List[int] = [
+        1 if all_section_idxs[i] != all_section_idxs[i + 1] else 0
+        for i in range(len(all_sentences) - 1)
+    ]
+
+    if sum(all_pair_labels) == 0:
+        return []
+
+    total = len(all_sentences)
+    win   = CFG.window_size
+    step  = CFG.stride
+
+    starts = list(range(0, total - win + 1, step))
+    if total >= win and (not starts or starts[-1] + win < total):
+        starts.append(total - win)
+
     segments: List[Segment] = []
-    total    = len(all_sentences)
-    win      = CFG.window_size
-    step     = CFG.stride
+    seen = set()
+    for start in starts:
+        if start in seen:
+            continue
+        seen.add(start)
+        end   = start + win
+        sents = all_sentences[start:end]
+        plabs = all_pair_labels[start:end - 1]
 
-    for start in range(0, total - win + 1, step):
-        end = start + win
-        segments.append(Segment(
-            sentences  = all_sentences[start:end],
-            boundaries = all_boundaries[start:end],
-            source     = source,
-            language   = language,
-            doc_id     = doc_id,
-        ))
+        if len(plabs) > 0 and sum(plabs) / len(plabs) > 0.50:
+            continue
 
-    if total > win and (total - win) % step != 0:
         segments.append(Segment(
-            sentences  = all_sentences[-win:],
-            boundaries = all_boundaries[-win:],
-            source     = source,
-            language   = language,
-            doc_id     = doc_id,
+            sentences   = sents,
+            pair_labels = plabs,
+            source      = source,
+            language    = language,
+            doc_id      = doc_id,
         ))
 
     return segments
 
 
-# WIKIPEDIA
-
-SKIP_SECTIONS = {
-    # İngilizce
-    "references", "see also", "external links", "notes",
-    "bibliography", "further reading", "footnotes",
-    "citations", "sources", "works cited",
-    # Türkçe
-    "kaynakça", "ayrıca bakınız", "dış bağlantılar", "notlar",
-    "dipnotlar", "kaynaklar", "bibliyografya",
-}
-
-# Wikipedia wikitext  == Başlık == şeklinde
-SECTION_PATTERN = re.compile(r'\n={2,4}\s*(.+?)\s*={2,4}\n')
-
-
-def parse_wikipedia_sections(text: str) -> List[Tuple[str, str]]:
-
-    sections: List[Tuple[str, str]] = []
-
-    parts = SECTION_PATTERN.split(text)
-
-    intro = parts[0].strip()
-    if len(intro) > 80:
-        sections.append(("__intro__", intro))
-
-    # Başlık-içerik çiftleri
-    i = 1
-    while i + 1 < len(parts):
-        title   = parts[i].strip()
-        content = parts[i + 1].strip()
-        i += 2
-
-        if title.lower() in SKIP_SECTIONS:
-            continue
-        if len(content) < 30:
-            continue
-
-        sections.append((title, content))
-
-    return sections
-
+#  WIKIPEDIA
 
 def collect_wikipedia(language: str, max_articles: int) -> List[Segment]:
     from datasets import load_dataset
 
-    config = "20231101.tr" if language == "tr" else "20231101.en"
-    source = f"wikipedia_{language}"
+    config  = "20231101.tr" if language == "tr" else "20231101.en"
+    source  = f"wikipedia_{language}"
 
-    dataset  = load_dataset("wikimedia/wikipedia", config, split="train", streaming=True)
+    print(f"[Wikipedia-{language.upper()}] Dataset yükleniyor (cache'den)...")
+    dataset = load_dataset("wikimedia/wikipedia", config, split="train")
+    print(f"[Wikipedia-{language.upper()}] {len(dataset)} makale hazır.")
+
+    # TR Wikipedia daha küçük ve stub oranı yüksek — çarpanı büyüt
+    multiplier  = 8 if language == "tr" else 5
+    sample_size = min(max_articles * multiplier, len(dataset))
+    dataset = dataset.shuffle(seed=42).select(range(sample_size))
+    print(f"  {sample_size} makale seçildi, işleniyor...")
+
     segments: List[Segment] = []
-    seen_ids = set()
-    pbar     = tqdm(total=max_articles, desc=f"Wikipedia {language.upper()}")
+    seen_ids: set = set()
+
+    skip_counts: Dict[str, int] = {
+        "too_short":    0,
+        "junk":         0,
+        "few_sections": 0,
+        "no_segments":  0,
+        "duplicate":    0,
+    }
+
+    pbar = tqdm(total=max_articles, desc=f"Wikipedia {language.upper()}")
 
     for article in dataset:
         if pbar.n >= max_articles:
             break
-        if len(article["text"]) < 200:
+
+        text  = article.get("text", "")
+        title = article.get("title", "")
+
+        if len(text) < _MIN_TEXT_LEN:
+            skip_counts["too_short"] += 1
             continue
 
-        sections = parse_wikipedia_sections(article["text"])
-        if len(sections) < 2:
+        if is_junk_article(title, text, language=language):
+            skip_counts["junk"] += 1
             continue
 
-        doc_id = make_doc_id(f"wiki_{language}", article["title"])
+        doc_id = make_doc_id(f"wiki_{language}", title)
         if doc_id in seen_ids:
+            skip_counts["duplicate"] += 1
             continue
         seen_ids.add(doc_id)
+
+        sections = parse_wikipedia_sections(text)
+        if len(sections) < CFG.min_sections:
+            skip_counts["few_sections"] += 1
+            continue
 
         segs = build_segments(sections, source=source, language=language, doc_id=doc_id)
-        if segs:
-            segments.extend(segs)
-            pbar.update(1)
+        if not segs:
+            skip_counts["no_segments"] += 1
+            continue
+
+        segments.extend(segs)
+        pbar.update(1)
 
     pbar.close()
-    print(f"[Wikipedia-{language.upper()}] {len(segments)} segment toplandı.")
+
+    total_skipped = sum(skip_counts.values())
+    print(f"\n[Wikipedia-{language.upper()}] {len(segments)} segment | "
+          f"{pbar.n} makale kabul | {total_skipped} atlandı")
+    print(f"  Atlama detayı: {skip_counts}")
+
     return segments
 
 
-# OPENWEBTEXT (EN)
+#  SAVE
 
-def collect_openwebtext(max_articles: int) -> List[Segment]:
-
-    from datasets import load_dataset
-
-    source = "openwebtext_en"
-  
-    try:
-        dataset = load_dataset(
-            "Skylion007/openwebtext",
-            split="train",
-            streaming=True,
-        )
-    except Exception as e:
-        print(f"[OpenWebText Yüklenemedi: {e}")
-        return []
-
-    segments: List[Segment] = []
-    seen_ids: set           = set()
-    pbar      = tqdm(total=max_articles, desc="OpenWebText")
-
-    for article in dataset:
-        if pbar.n >= max_articles:
-            break
-
-        text = (article.get("text") or "").strip()
-        if len(text) < 500:
-            continue
-
-        # her 4 paragraf bir bölüm
-        paragraphs = [p.strip() for p in text.split("\n\n") if len(p.strip()) > 80]
-        if len(paragraphs) < 4:
-            # \n\n yoksa \n ile dene
-            paragraphs = [p.strip() for p in text.split("\n") if len(p.strip()) > 80]
-        if len(paragraphs) < 4:
-            continue
-
-        sections: List[Tuple[str, str]] = []
-        group_size = 4
-        for i in range(0, len(paragraphs), group_size):
-            group = " ".join(paragraphs[i:i + group_size])
-            if len(group) > 100:
-                sections.append((f"para_{i}", group))
-
-        if len(sections) < 2:
-            continue
-
-        doc_id = make_doc_id("openwebtext_en", text[:80])
-        if doc_id in seen_ids:
-            continue
-        seen_ids.add(doc_id)
-
-        segs = build_segments(sections, source=source, language="en", doc_id=doc_id)
-        if segs:
-            segments.extend(segs)
-            pbar.update(1)
-
-    pbar.close()
-    print(f"[OpenWebText-EN] {len(segments)} segment toplandı.")
-    return segments
-
-
-# KAYDET
-
-def save_dataset(segments: List[Segment], output_dir: str):
-
+def save_dataset(segments: List[Segment], output_dir: str) -> None:
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
-    # Kaynağa göre
-    source_groups: dict = {}
+    source_to_docs: Dict[str, set] = {}
     for seg in segments:
-        source_groups.setdefault(seg.source, set()).add(seg.doc_id)
+        source_to_docs.setdefault(seg.source, set()).add(seg.doc_id)
 
     train_ids: set = set()
     val_ids:   set = set()
     test_ids:  set = set()
 
-    for source, ids in source_groups.items():
-        id_list = list(ids)
-        random.shuffle(id_list)
-        n = len(id_list)
-
+    rng = random.Random(CFG.random_seed)
+    for source, id_set in source_to_docs.items():
+        id_list = sorted(id_set)
+        rng.shuffle(id_list)
+        n     = len(id_list)
         t_end = int(n * CFG.train_ratio)
         v_end = int(n * (CFG.train_ratio + CFG.val_ratio))
-
         train_ids.update(id_list[:t_end])
         val_ids.update(id_list[t_end:v_end])
         test_ids.update(id_list[v_end:])
@@ -316,7 +402,7 @@ def save_dataset(segments: List[Segment], output_dir: str):
         "test":  [s for s in segments if s.doc_id in test_ids],
     }
 
-    all_stats = {}
+    all_stats: Dict = {}
 
     for name, segs in splits.items():
         path = os.path.join(output_dir, f"{name}.jsonl")
@@ -324,20 +410,19 @@ def save_dataset(segments: List[Segment], output_dir: str):
             for seg in segs:
                 f.write(json.dumps(asdict(seg), ensure_ascii=False) + "\n")
 
-        total_sents  = sum(len(s.sentences)  for s in segs)
-        total_bounds = sum(sum(s.boundaries) for s in segs)
-        ratio        = total_bounds / total_sents if total_sents else 0
+        total_pairs  = sum(len(s.pair_labels) for s in segs)
+        total_bounds = sum(sum(s.pair_labels) for s in segs)
+        ratio        = total_bounds / total_pairs if total_pairs else 0
 
-        # Kaynak ve dil dağılımı
-        sources:   dict = {}
-        languages: dict = {}
+        sources:   Dict[str, int] = {}
+        languages: Dict[str, int] = {}
         for s in segs:
-            sources[s.source]     = sources.get(s.source, 0) + 1
+            sources[s.source]     = sources.get(s.source, 0)     + 1
             languages[s.language] = languages.get(s.language, 0) + 1
 
         all_stats[name] = {
             "n_segments":     len(segs),
-            "n_sentences":    total_sents,
+            "n_pairs":        total_pairs,
             "n_boundaries":   total_bounds,
             "boundary_ratio": round(ratio, 6),
             "sources":        sources,
@@ -346,9 +431,9 @@ def save_dataset(segments: List[Segment], output_dir: str):
 
         print(
             f"[{name.upper():5}] {len(segs):6} segment | "
+            f"{total_pairs:7} çift | "
             f"boundary: {ratio:.2%} | "
-            f"dil: {languages} | "
-            f"→ {path}"
+            f"dil: {languages}"
         )
 
     stats_path = os.path.join(output_dir, "stats.json")
@@ -357,36 +442,47 @@ def save_dataset(segments: List[Segment], output_dir: str):
     print(f"\n[Stats] → {stats_path}")
 
 
+def print_sample_boundaries(segments: List[Segment], n: int = 5) -> None:
+    print("\n── Örnek boundary çiftleri (elle kontrol et) ──")
+    shown = 0
+    for seg in segments:
+        if shown >= n:
+            break
+        for i, label in enumerate(seg.pair_labels):
+            if label == 1:
+                print(f"\n  [{seg.source} | {seg.doc_id[:35]}]")
+                print(f"  Önce : {seg.sentences[i][:110]}")
+                print(f"  Sonra: {seg.sentences[i+1][:110]}")
+                shown += 1
+                break
+    print("─" * 50)
 
-# MAIN
+
+
+#  MAIN
 
 if __name__ == "__main__":
-    random.seed(42)
+    random.seed(CFG.random_seed)
 
-    ALL_SEGMENTS: List[Segment] = []
+    ALL: List[Segment] = []
+    ALL += collect_wikipedia(language="en", max_articles=CFG.wiki_en_articles)
+    ALL += collect_wikipedia(language="tr", max_articles=CFG.wiki_tr_articles)
 
-    ALL_SEGMENTS += collect_wikipedia(language="en", max_articles=CFG.wiki_en_articles)
-    ALL_SEGMENTS += collect_wikipedia(language="tr", max_articles=CFG.wiki_tr_articles)
+    total_pairs  = sum(len(s.pair_labels) for s in ALL)
+    total_bounds = sum(sum(s.pair_labels) for s in ALL)
 
-    ALL_SEGMENTS += collect_openwebtext(max_articles=CFG.openwebtext_articles)
+    print(f"\n{'─'*55}")
+    print(f"  Toplam segment  : {len(ALL):,}")
+    print(f"  Toplam çift     : {total_pairs:,}")
+    print(f"  Boundary oranı  : {total_bounds/total_pairs:.2%}" if total_pairs else "")
 
-    print(f"\n{'─'*50}")
-    print(f" Toplam {len(ALL_SEGMENTS)} segment")
+    lang_counts: Dict[str, int] = {}
+    for s in ALL:
+        lang_counts[s.language] = lang_counts.get(s.language, 0) + 1
+    print(f"  Dil dağılımı    : {lang_counts}")
+    print(f"{'─'*55}\n")
 
-    # Kaynak ve dil dağılımı
-    source_counts: dict = {}
-    lang_counts:   dict = {}
-    for s in ALL_SEGMENTS:
-        source_counts[s.source]   = source_counts.get(s.source, 0) + 1
-        lang_counts[s.language]   = lang_counts.get(s.language, 0) + 1
+    print_sample_boundaries(ALL, n=5)
 
-    print("\nKaynak dağılımı:")
-    for src, cnt in sorted(source_counts.items()):
-        pct = cnt / len(ALL_SEGMENTS) * 100
-        print(f"  {src:<25} {cnt:6} segment  ({pct:.1f}%)")
-
-    print(f"\nDil dağılımı: {lang_counts}")
-    print(f"{'─'*50}\n")
-
-    save_dataset(ALL_SEGMENTS, output_dir=CFG.output_dir)
-    print("\n Bitti.")
+    save_dataset(ALL, output_dir=CFG.output_dir)
+    print("\n  Bitti.")
