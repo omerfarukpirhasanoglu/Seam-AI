@@ -1,8 +1,8 @@
 # Seam AI (pytorch tabanlı NLP projem)
 
-**RAG pipeline'ları için anlamsal metin bölümleme modeli.**
+RAG pipeline'ları için anlamsal metin bölümleme modeli.
 
-Geliştirdiğim bu NLP modeli; RAG için hazırlanan hem İngilizce hem Türkçe dokümanların chunking problemini dokümanı anlamsal bölümlere ayırarak çözen, böylece RAG’dan maximum verim alınmasını sağlayan bir NLP modelidir. Model, cümle bazında konunun değiştiği yeri tespit edebiliyor. Ayrıca RAG işlemine doğrudan girebilecek şekilde embedding uygulanmış JSON formatında çıktı alıyorsunuz.
+Geliştirdiğim bu NLP modeli; RAG için hazırlanan hem İngilizce hem Türkçe dokümanların chunking problemini dokümanı anlamsal bölümlere ayırarak çözen, böylece RAG'dan maximum verim alınmasını sağlayan bir NLP modelidir. Model, cümle bazında konunun değiştiği yeri tespit edebiliyor. Ayrıca RAG işlemine doğrudan girebilecek şekilde embedding uygulanmış JSON formatında çıktı alıyorsunuz.
 
 Mimarisi; mE5-small base encoderin üzerine kendi kurduğum özel bir Cross-Sentence Attention mekanizmalı Transformer bloğundan oluşuyor. Bu sayede klasik bir bi-LSTM yapısına göre çok daha esnek şekilde dokümanı tarayabiliyor, ayrıca max_sents=20 değeri ile Transformerin ilgilendiği kısım sınırlandırılıyor ve bu pencerede anlam kopukluğu aranıyor. Bu hem birden fazla boundary bulmak için yeterli bir pencere büyüklüğü sağlıyor, hem de Transformer mimarisinin ciddi dezavantajı olan O(N²) şeklindeki çılgın time complexity derdine de deva oluyor.
 
@@ -27,7 +27,7 @@ Chunk Sınırları
 
 **mE5-small** (`intfloat/multilingual-e5-small`) her cümlenin kendi içindeki anlamını encode eder.
 
-**Cross-Sentence Attention** cümleler arası ilişkiyi modelleyen özel bir transfomer bloğudur. her cümle diğer tüm cümleleri görür, sıralı bağımlılık yoktur.
+**Cross-Sentence Attention** cümleler arası ilişkiyi modelleyen özel bir transformer bloğudur. Her cümle diğer tüm cümleleri görür, sıralı bağımlılık yoktur.
 
 **Boundary Classifier** komşu iki cümle arasında anlamsal geçiş olup olmadığını tahmin eder.
 
@@ -36,39 +36,79 @@ Chunk Sınırları
 ## Özellikler
 
 - **Çok dilli** : Türkçe ve İngilizce aynı modelle desteklenir
-- **Uzun döküman desteği** : Sliding window inference ile sınırsız uzunlukta metin işler
+- **Uzun doküman desteği** : Sliding window inference ile sınırsız uzunlukta metin işler
 - **Ayarlanabilir hassasiyet** : `threshold` parametresiyle chunk granülaritesi kontrol edilir
-- **Production-ready** : ONNX formatında
+- **Production-ready** : PyTorch `.pt` formatında
 
 ---
 
 ## Veri
 
-| Kaynak | Dil | Segment |
+| Kaynak | Dil | Makale |
 |---|---|---|
-| Wikipedia | EN | ~33K |
-| Wikipedia | TR | ~17K |
-| OpenWebText | EN | ~2.5K |
-| **Toplam** | | **~52K** |
+| Wikipedia | EN | ~15K |
+| Wikipedia | TR | ~5K |
+| **Toplam segment** | | **~78K** |
 
-Boundary oranı: **%8.87** 5 paragraflık gruplama ile organik section geçişlerinden üretildi.
+Boundary oranı: **%8.3** — Wikipedia bölüm geçişlerinden organik olarak üretildi.
+
+**Veri pipeline'ındaki kritik kararlar:**
+
+- Etiketleme `pair_labels` bazlı: her `(cümle_i, cümle_i+1)` çifti bağımsız olarak etiketlendi. "Son cümle = boundary" yaklaşımı terk edildi; model pozisyon değil anlam öğreniyor.
+- Disambiguation, stub, liste ve kategori sayfaları agresif filtrelerle elendi.
+- Sliding window stride=15 ile pencere örtüşmesi minimize edildi.
+- Bölüm başına minimum 2 cümle ve 200 karakter şartı; tek cümlelik bölümler boundary kaynağı olarak kullanılmıyor.
+- Her pencerede boundary oranı %50'yi geçiyorsa pencere gürültülü sayılıp atlandı.
 
 ---
 
 ## Eğitim
 
-| Parametre | Değer |
+İki fazlı eğitim stratejisi uygulandı:
+
+| Parametre | Faz 1 | Faz 2 |
+|---|---|---|
+| Encoder | Donduruldu | Açıldı |
+| Head LR | 1e-4 | 2e-5 |
+| Encoder LR | — | 5e-6 |
+| Batch size | 1024 | 96 |
+| Max epoch | 5 | 15 |
+| Optimizer | AdamW | AdamW |
+| Scheduler | ReduceLROnPlateau | ReduceLROnPlateau |
+| Loss | Focal Loss (γ=2.0, pos_weight=7.0) | ← aynı |
+
+**Faz 1:** Encoder donukken sadece Cross-Sentence Attention ve classifier veriye aşina oluyor. mE5'in pretrained ağırlıkları korunuyor.
+
+**Faz 2:** Encoder açılıyor, tüm model birlikte ince ayar alıyor. ReduceLROnPlateau plateau'da LR'yi otomatik yarıya indiriyor.
+
+**Loss tasarımı:** BCEWithLogitsLoss yerine Focal Loss tercih edildi. %8 boundary oranıyla modelin gördüğü örneklerin %92'si negatif; focal loss kolay negatiflerin ağırlığını `(1-p)^γ` ile düşürüp modeli zor boundary örneklerine odaklıyor. pos_weight ile birlikte dengesizlik çift katlı telafi ediliyor.
+
+**Sonuçlar:**
+
+| Metrik | Değer |
 |---|---|
-| Base model | `intfloat/multilingual-e5-small` |
-| Encoder LR | 5e-6 |
-| Head LR | 2e-5 |
-| Batch size | 16 |
-| Epochs | 5 |
-| Optimizer | AdamW + cosine warmup |
-| Loss | BCEWithLogitsLoss (pos_weight: 10.3) |
+| Val F1 | 0.4860 |
+| Precision | 0.4803 |
+| Recall | 0.4919 |
+| Threshold | 0.60 |
+
+---
+
+## Kurulum
+
+```bash
+git clone https://github.com/omerfarukpirhasanoglu/SeamAI
+pip install -r requirements.txt
+```
+
+PyTorch `.pt` formatındaki model dosyasının proje kök dizininde olmasına dikkat edin:
+
+```
+smart_chunker.pt
+```
 
 ---
 
 ## Teknolojiler
 
-`PyTorch` `HuggingFace Transformers` `ONNX Runtime` `Python` `mE5-small`
+`PyTorch` `HuggingFace Transformers` `FastAPI` `Docker`
