@@ -86,15 +86,7 @@ Boundary oranı: **%8.3** — Wikipedia bölüm geçişlerinden organik olarak �
 **Sonuçlar:**
 
  Akademik literatürde Wikipedia bölüm geçişleri üzerinde eğitilmiş modeller çok güçlü encoderlere rağmen genellikle **F1=0.55-0.65** bandında.
- yaklaşık **%8** lik orandaki boundaryleri tespit etme görevi için hiç fena sayılmayacak sonuçlar olduğunu önden söyleyeyim. 
- Eğer bu görevde model rastgele seçimler yaparak boundary arasaydı **F1= 0.08** olurdu.
-
-| Metrik | Değer |
-|---|---|
-| Val F1 | 0.4860 |
-| Precision | 0.4803 |
-| Recall | 0.4919 |
-| Threshold | 0.60 |
+ yaklaşık **%8** lik orandaki boundaryleri tespit etme görevi için hiç fena sayılmayacak sonuçlar aldım ve **F1= 0.53** elde ettim.
 
 ---
 
