@@ -48,7 +48,7 @@ Chunk Sınırları
 |---|---|---|
 | Wikipedia | EN | ~15K |
 | Wikipedia | TR | ~5K |
-| **Toplam segment** | | **~78K** |
+| **Toplam segment** | | **~52K** |
 
 Boundary oranı: **%8.3** — Wikipedia bölüm geçişlerinden organik olarak üretildi.
 
